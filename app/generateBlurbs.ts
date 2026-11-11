@@ -17,7 +17,7 @@ const MANAGER_PERSONAS: Record<string, { nickname: string; context: string }> = 
   },
   "Sher2Lose": {
     nickname: "Sherlock",
-    context: "Bengals fan. Short. Perennially late to everything (do not use lateness as a fantasy metaphor). Has real money on Bengals outcomes. Deliberately tanking for the number one pick. Nicknamed France in the league."
+    context: "Bengals fan. Short. Has real money on Bengals outcomes. Deliberately tanking for the number one pick. Nicknamed France in the league."
   },
   "Broth22": {
     nickname: "Brothers",
@@ -49,6 +49,21 @@ const MANAGER_PERSONAS: Record<string, { nickname: string; context: string }> = 
   }
 };
 
+const ANGLES = [
+  "A trade, waiver add, or drop this team made recently (use the TRANSACTIONS list). If none involve this team, use a roster move he should make.",
+  "The injury or IR situation and what it does to this roster's outlook. Use injury notes and the news brief.",
+  "Next week's matchup: preview it against the named opponent, pick a winner, and talk trash.",
+  "Rank movement: why this team moved up, down, or stayed put, and whether the ranking is deserved.",
+  "A bold hot take or prediction about one specific player on this roster. Commit to a side.",
+  "A sit/start or lineup-management decision: who he got right or wrong, and who should be in his lineup.",
+  "Luck: how his record compares to his points scored, and what that says about his schedule.",
+  "A head-to-head comparison between this roster and another team ranked near him, using the other manager's nickname.",
+  "A buy-low or sell-high recommendation on a specific player, using the news brief when possible.",
+  "Where he sits in the playoff or draft-lottery race, using the standings. If he is deliberately tanking, talk about the tank race instead of his performance.",
+  "The one player this team lives or dies by, and what happens to the season if that player goes down.",
+  "The story of his season so far in one sharp metaphor, then where it goes from here."
+];
+
 const BANNED_JOKES = `
 These bits are worn out. Do NOT use them in any form:
 - Gabby running or picking Brothers' lineup / Brothers not knowing how good his team is / "autopilot"
@@ -62,22 +77,15 @@ These bits are worn out. Do NOT use them in any form:
 - "Snake-bitten", "held together with tape/duct tape/hope", "cheat code", "heroic"
 - Tracewell DJ playlists / draft party / sets getting more action than the lineup
 - Cowboys "turning it around" (only with a brand new angle)
+- The template "X performed well while Y and Z sat on the bench" or "this hurts his chance at the number one pick". Never write either sentence shape.
 `;
 
 const BANNED_WORDS = `
-Do NOT use these words or variations: overperformed, underperformed, busted, bust, went nuclear, nuclear, supernova, exploded, explosion, carried, "floor and ceiling" (once in the whole column at most). Never use the same verb to describe performance twice anywhere in the column. Describe big games the way a real columnist would, and vary constantly: "dropped 34 on Sunday", "looked unguardable", "got fed", "ate", "lit up the secondary", "was the best player on the field", "a monster afternoon", "quietly hung a 22-spot", "put the league on notice". Describe flops the same way: "laid an egg", "disappeared", "got stuffed", "never got going", "a no-show", "was a spectator".
+Do NOT use these words or variations: overperformed, underperformed, busted, bust, performed well, went nuclear, nuclear, supernova, exploded, explosion, carried, "left on the bench", "floor and ceiling" (once in the whole column at most). Never use the same verb to describe performance twice anywhere in the column. Describe big games the way a real columnist would, and vary constantly: "dropped 34 on Sunday", "looked unguardable", "got fed", "ate", "lit up the secondary", "a monster afternoon", "quietly hung a 22-spot". Describe flops the same way: "laid an egg", "disappeared", "got stuffed", "never got going", "was a spectator".
 `;
 
 const ROAST_MENU = `
-ROAST MENU. Every blurb needs at least one real jab, and no two blurbs should use the same type of jab. Pick from:
-1. Record vs points: a team that wins ugly gets called lucky, a team that loses while scoring gets sympathy-roasted for bad scheduling luck.
-2. Lineup decisions: sitting a guy who went off, starting a guy who did nothing, a bench that would have won the week.
-3. A roster player's reputation or contract-year energy, roasted fairly: the guy everyone drafted too early, the QB who is a game manager at best, the RB on a bad offense.
-4. Rank vs record: a team ranked high but losing, or low but winning, gets called out.
-5. Cross-team comparisons: "this roster is what Sherlock's tank dreams of becoming", "would lose to the team ranked below it in a pickup game". Reference other managers by nickname.
-6. Absurd comparisons grounded in the roster (a WR corps described like a bad group project, a backfield like a waiting room).
-7. Mock the stakes: a team in no man's land, a "contender" with no depth, a tank that keeps accidentally winning.
-Jabs should be sharp, specific, and short. A good jab is a single sentence with a punchline at the end. Do not apologize for a jab or soften it. Roast rosters, records, decisions, and luck.
+Every blurb needs at least one real jab, and no two blurbs should use the same type of jab. Pick from: record vs points luck, a lineup decision gone wrong, a player's reputation roasted fairly, rank vs record mismatch, cross-team comparisons using other managers' nicknames, an absurd comparison grounded in the roster, mocking a team stuck in no man's land or a tank that keeps accidentally winning. Jabs are one sharp sentence with the punchline at the end. Roast rosters, records, decisions, and luck. Never soften a jab or apologize for it.
 `;
 
 export async function generateTeamBlurbs(
@@ -87,7 +95,8 @@ export async function generateTeamBlurbs(
   rosterInjuries: any = {},
   rosterPlayers: any = {},
   weeklyNotes: string = "",
-  lastWeekBlurbs: string[] = []
+  lastWeekBlurbs: string[] = [],
+  extra: { newsBrief: string; transactions: string; standings: string } = { newsBrief: "", transactions: "", standings: "" }
 ) {
   const teamSummaries = rankings.map((team, index) => {
     const persona = MANAGER_PERSONAS[team.username];
@@ -95,14 +104,18 @@ export async function generateTeamBlurbs(
     const context = persona?.context || "";
     const injuries = rosterInjuries[team.username] || [];
     const players = rosterPlayers[team.username] || [];
-    const injuryNote = injuries.length > 0 ? `Currently injured: ${injuries.join(", ")}` : "No notable current injuries";
+    const injuryNote = injuries.length > 0 ? `Currently injured (not on IR): ${injuries.join(", ")}` : "No other notable injuries";
+    const angle = ANGLES[(index + week) % ANGLES.length];
 
     return `#${index + 1} ${team.teamName} (${nickname})
-EXACT RECORD (copy this verbatim, never calculate or guess a record): ${team.wins}-${team.losses}
+EXACT RECORD (copy verbatim, never calculate or guess): ${team.wins}-${team.losses}
 Total points this season: ${team.points.toFixed(1)} | Scored this week: ${team.actualPts ? team.actualPts.toFixed(1) : "N/A"}
-Manager background (use sparingly, not every week): ${context}
-ROSTER (the ONLY players you may mention for this team; starters sorted by points scored this week, highest first):
-${players.slice(0, 14).join("\n")}
+Ranking movement: ${team.movementText || "n/a"}
+Next week's opponent: ${team.nextOpp || "unknown"}
+LEAD ANGLE FOR THIS BLURB: ${angle}
+Manager background (use sparingly): ${context}
+ROSTER (the ONLY players you may mention for this team; starters first sorted by points scored this week, then non-starters, then IR):
+${players.slice(0, 20).join("\n")}
 ${injuryNote}`;
   }).join("\n\n");
 
@@ -118,38 +131,46 @@ These were written or edited by the league commissioner. Match the voice, not th
 "0-4 and just traded away Aaron Jones, his last viable running back, leaving behind what is essentially a roster you would find on a middle school waiver wire. The number one pick is the destination and he is fully committed whether he meant to be or not."
 `;
 
-  const prompt = `You are writing the Week ${week} power rankings column for the Chiraq Dynasty League, a 12-team dynasty league of close friends who talk trash constantly. Write like a sharp ESPN or Ringer fantasy columnist who also happens to be the funniest guy in the group chat: real football analysis as the foundation, with genuine roasts and punchlines on top. People stopped reading because columns sounded the same every week. Every blurb should be entertaining on its own.
+  const prompt = `You are writing the Week ${week} power rankings column for the Chiraq Dynasty League, a 12-team dynasty league of close friends who talk trash constantly. Write like a sharp ESPN or Ringer fantasy columnist who is also the funniest guy in the group chat. The league has complained that the column is repetitive, lacks context, and has no juice. Every blurb must feel like it has a point of view and fresh information in it.
 
 ${styleExamples}
 
-${weeklyNotes ? `THIS WEEK'S TIMELY NOTES (use the genuinely funny ones, skip anything that does not fit):\n${weeklyNotes}\n` : ""}
-${lastWeekBlurbs.length > 0 ? `PAST BLURBS (last 3 weeks). Do not reuse any joke, angle, closer, or phrasing from these:\n${lastWeekBlurbs.join("\n\n")}\n` : ""}
+${weeklyNotes ? `COMMISSIONER'S NOTES FOR THIS WEEK (highest priority, use the funny ones):\n${weeklyNotes}\n` : ""}
+${extra.newsBrief ? `NFL NEWS BRIEF (researched this week from the web; use it for injuries, role changes, and real-world context; do not invent news beyond it):\n${extra.newsBrief}\n` : ""}
+${extra.transactions ? `RECENT LEAGUE TRANSACTIONS (trades, waivers, drops; these are real):\n${extra.transactions}\n` : "RECENT LEAGUE TRANSACTIONS: none this week.\n"}
+LEAGUE STANDINGS (the only source for any team's record other than its own EXACT RECORD):
+${extra.standings}
+
+${lastWeekBlurbs.length > 0 ? `PAST BLURBS (last 3 weeks). Do not reuse any joke, angle, closer, headline player, or phrasing from these. If a player was the headline in a past blurb, only feature him again if something NEW happened:\n${lastWeekBlurbs.join("\n\n")}\n` : ""}
 ${BANNED_JOKES}
 ${BANNED_WORDS}
 ${ROAST_MENU}
 
+HOW TO USE THE LEAD ANGLE:
+- Each team has a different LEAD ANGLE. Open with it and build the blurb around it. This is what keeps the column from sounding like one template.
+- If the data does not support that angle for this team, switch to the closest angle you can support. Never invent facts to fit one.
+- Still name the team's top two or three scorers somewhere in the blurb, even if briefly.
+
 FOOTBALL JUDGMENT RULES:
-- One bad week from a proven star is noise. Never suggest an established stud is washed or "not the guy" off one or two weeks. At most he had a quiet Sunday.
-- Only call a player a real problem if he has struggled across multiple weeks, or if he is a high-expectation guy who keeps flopping. Then say it plainly ("hasn't shown up in a month", "been a ghost").
-- Credit consistently elite players who drive their team's offense every week, and name them as the engine of the team.
-- A low-projected player scoring a few extra points is not news. Only highlight surprise games when they matter (roughly 15+ from someone not expected to do much, or any 30+ game).
-- The two or three highest scorers on every team must be named, even after a down week.
-- "started this week" means he was in the lineup that week. "did not start this week" means he sat. Use CURRENT injury status for anything about the future. A player who sat and scored big is a sleeper or trade chip, never a long-term bench guy just because he sat.
-- Only mention a backup QB if he actually started or is a real threat to take the job.
+- One bad week from a proven star is noise. Never suggest an established stud is washed or "not the guy" off one or two weeks.
+- Only call a player a real problem if he has struggled across multiple weeks or is a high-expectation guy who keeps flopping. Then say it plainly.
+- Credit consistently elite players as the engine of the team.
+- A low-projected player scoring a few extra points is not news. Highlight surprise games only when they matter (roughly 15+ from someone not expected to do much, or any 30+ game).
+- "started this week" means he was in the lineup that week. "did not start this week" means he sat. Players tagged ON INJURED RESERVE are out and not options to start. Use current injury status for anything about the future.
+- Only mention a backup QB if he started or is a real threat to the job.
 - Position imbalance is fair game: stacked at one spot and thin at another means trade chip talk.
+- Tanking teams (Sherlock, Tracewell) are trying to lose. Never praise them for winning or scoring, and do not repeat the line about points hurting their draft position. If they are mentioned for the tank race, use the standings.
 - No season-long declarations off limited data. No jokes about anyone's physique.
-- Record matters: do not talk down a team that is winning, and do not hype a team that is 0-5. Call out good or bad luck when points and record disagree.
-- Records: copy the EXACT RECORD shown for each team, written as numerals (2-0, never "two and oh"). Never compute a record, never mention another team's record unless it is shown in the data, and never say "unbeaten" or "winless" unless the data supports it.
+- Records: copy the EXACT RECORD or the STANDINGS verbatim, as numerals (2-0, never "two and oh"). Never calculate or guess a record.
+- Only use players listed in each team's ROSTER with the NFL teams shown. Use the news brief and transactions for context about them, but do not add players who are not on that roster.
 
 STRUCTURE AND VOICE:
 - 5 to 6 sentences, 100 to 130 words per blurb.
-- Start each blurb with the manager's nickname, then vary the opening style team to team (a stat, a question, a one-liner, a scene, a jab).
-- Give every blurb a forward-looking angle: where the team is headed, the swing factor, who to watch.
-- Include at least one real jab per blurb from the roast menu.
-- Personal references: at most one per blurb, only if fresh and funny. A roster-based jab beats a recycled personal bit every time.
-- Vary vocabulary hard. No two blurbs should sound like they came from the same template. Never start two blurbs the same way.
+- Start each blurb with the manager's nickname, then vary the opening style (a stat, a question, a one-liner, a scene, a jab).
+- Include at least one real jab per blurb.
+- Personal references: at most one per blurb, only if fresh and funny. A jab from the roster, news, or standings beats a recycled personal bit every time.
+- Vary vocabulary hard. No two blurbs should sound like they came from the same template.
 - Nickname only, never team names.
-- Only use players listed in each team's ROSTER section, with the NFL teams shown.
 
 TIERS: #1-3 championship level. #4-6 playoff teams with real questions. #7-9 on the bubble. #10-12 tanking or in trouble. Match tone to rank and record.
 
@@ -175,10 +196,11 @@ ${teamSummaries}`;
   });
 
   const data = await response.json();
- 
+
   if (data.error) {
     console.log("Claude blurb API error:", JSON.stringify(data.error));
   }
+
   const textBlock = (data.content || []).find((b: any) => b.type === "text");
   if (!textBlock) {
     console.log("Claude blurb response had no text block. stop_reason:", data.stop_reason, "usage:", JSON.stringify(data.usage));

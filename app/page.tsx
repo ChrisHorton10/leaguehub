@@ -3,6 +3,7 @@ import { generateTeamBlurbs } from "./generateBlurbs";
 import { generateMatchupRecaps } from "./generateRecaps";
 import { saveWeeklyStats, getHotColdPlayers } from "./hotCold";
 import { getClaudeRosterScores } from "./scoreRosters";
+import { getNewsBrief } from "./newsBrief";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -10,7 +11,7 @@ const supabase = createClient(
 );
 
 const LEAGUE_ID = "1330820695583625216";
-const CURRENT_WEEK = 8;
+const CURRENT_WEEK = 9;
 const IS_OFFSEASON = false;
 
 const MANAGER_NICKNAMES: Record<string, string> = {
@@ -28,22 +29,35 @@ const MANAGER_NICKNAMES: Record<string, string> = {
   "Gillilig": "Gill"
 };
 
+async function safeJson(url: string) {
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    return await res.json();
+  } catch (e) {
+    return [];
+  }
+}
+
 async function getLeagueData() {
-  const [rostersRes, usersRes, matchupsRes] = await Promise.all([
-    fetch(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/rosters`, { cache: "no-store" }),
-    fetch(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/users`, { cache: "no-store" }),
-    fetch(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/matchups/${CURRENT_WEEK}`, { cache: "no-store" })
+  const [rosters, users, matchups, nextMatchups, tx1, tx2] = await Promise.all([
+    safeJson(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/rosters`),
+    safeJson(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/users`),
+    safeJson(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/matchups/${CURRENT_WEEK}`),
+    safeJson(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/matchups/${CURRENT_WEEK + 1}`),
+    safeJson(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/transactions/${CURRENT_WEEK - 1}`),
+    safeJson(`https://api.sleeper.app/v1/league/${LEAGUE_ID}/transactions/${CURRENT_WEEK}`)
   ]);
 
-  const rosters = await rostersRes.json();
-  const users = await usersRes.json();
-  const matchups = await matchupsRes.json();
+  const transactions = [
+    ...(Array.isArray(tx1) ? tx1 : []),
+    ...(Array.isArray(tx2) ? tx2 : [])
+  ];
 
-  return { rosters, users, matchups };
+  return { rosters, users, matchups, nextMatchups, transactions };
 }
 
 export default async function Home() {
-  const { rosters, users, matchups } = await getLeagueData();
+  const { rosters, users, matchups, nextMatchups, transactions } = await getLeagueData();
 
   const userMap: Record<string, any> = {};
   users.forEach((user: any) => {
@@ -71,7 +85,16 @@ export default async function Home() {
     console.log("Could not fetch player data", e);
   }
 
-  // Each roster's matchup entry for the week: tells us who ACTUALLY started that week and what everyone scored
+  const nick = (username: string) => MANAGER_NICKNAMES[username] || username;
+
+  // roster_id -> nickname, used for transactions and matchups
+  const rosterNickById: Record<number, string> = {};
+  rosters.forEach((roster: any) => {
+    const u = userMap[roster.owner_id];
+    if (u) rosterNickById[roster.roster_id] = nick(u.username);
+  });
+
+  // Each roster's matchup entry for the week: who actually started and what everyone scored
   const matchupByRoster: Record<number, any> = {};
   matchups.forEach((m: any) => {
     matchupByRoster[m.roster_id] = m;
@@ -82,6 +105,7 @@ export default async function Home() {
   const rosterScores: Record<string, number> = {};
   const rosterTeamData: any[] = [];
   const teamActualPts: Record<string, number> = {};
+  const notableNames = new Set<string>();
 
   rosters.forEach((roster: any) => {
     const user = userMap[roster.owner_id];
@@ -125,7 +149,6 @@ export default async function Home() {
       })
       .filter((p: any) => p && p.full_name && ["QB", "RB", "WR", "TE"].includes(p.position));
 
-    // Starters first (highest scorers on top), then everyone else by projection
     const startersSorted = eligible
       .filter((p: any) => weekStarterIds.has(p.player_id))
       .sort((a: any, b: any) => (b.actual_pts || 0) - (a.actual_pts || 0));
@@ -134,36 +157,54 @@ export default async function Home() {
       .sort((a: any, b: any) => b.pts_ppr - a.pts_ppr)
       .slice(0, 8);
 
+    // IR players were previously dropped entirely. Include them and tag them.
+    const irPlayers = (roster.reserve || [])
+      .map((id: string) => ({ ...allPlayers[id], player_id: id }))
+      .filter((p: any) => p && p.full_name && ["QB", "RB", "WR", "TE"].includes(p.position));
+
     const benchScore = othersSorted.reduce((sum: number, p: any) => sum + (p.pts_ppr || 0), 0);
     const lineupScore = (projectedPts * 0.75) + (benchScore * 0.25);
     rosterScores[user.username] = lineupScore;
+
+    const injuryDetail = (p: any) => {
+      const note = [p.injury_body_part, p.injury_notes].filter(Boolean).join(" - ");
+      return note ? ` (${note})` : "";
+    };
 
     const formatPlayerForBlurb = (p: any, started: boolean) => {
       const status = started ? "started this week" : "did not start this week";
       const proj = p.pts_ppr > 0 ? ` | projected ${p.pts_ppr.toFixed(1)}` : "";
       const actual = p.actual_pts !== undefined ? ` | scored ${p.actual_pts.toFixed(1)}` : "";
       const injury = p.injury_status && ["Out", "IR", "Doubtful", "Questionable"].includes(p.injury_status)
-        ? ` | CURRENT injury status: ${p.injury_status}`
+        ? ` | CURRENT injury status: ${p.injury_status}${injuryDetail(p)}`
         : "";
       return `${p.full_name} (${p.position}, ${p.team || "FA"}) | ${status}${proj}${actual}${injury}`;
     };
 
+    const formatIR = (p: any) =>
+      `${p.full_name} (${p.position}, ${p.team || "FA"}) | ON INJURED RESERVE (out)${injuryDetail(p)}`;
+
     rosterPlayers[user.username] = [
       ...startersSorted.map((p: any) => formatPlayerForBlurb(p, true)),
-      ...othersSorted.map((p: any) => formatPlayerForBlurb(p, false))
+      ...othersSorted.map((p: any) => formatPlayerForBlurb(p, false)),
+      ...irPlayers.map((p: any) => formatIR(p))
     ];
 
+    [...startersSorted, ...othersSorted.slice(0, 4), ...irPlayers].forEach((p: any) => {
+      if (p.full_name) notableNames.add(`${p.full_name} (${p.team || "FA"})`);
+    });
+
     const injured = (roster.players || [])
-      .filter((id: string) => !taxiIds.has(id))
+      .filter((id: string) => !taxiIds.has(id) && !reserveIds.has(id))
       .map((id: string) => allPlayers[id])
       .filter((p: any) => p && p.injury_status && ["Out", "IR", "Doubtful", "Questionable"].includes(p.injury_status))
-      .map((p: any) => `${p.full_name} (${p.injury_status})`);
+      .map((p: any) => `${p.full_name} (${p.injury_status}${injuryDetail(p)})`);
     if (injured.length > 0) rosterInjuries[user.username] = injured;
 
     rosterTeamData.push({
       username: user.username,
       teamName: user.name || user.username,
-      nickname: MANAGER_NICKNAMES[user.username] || user.username,
+      nickname: nick(user.username),
       starters: startersSorted.map((p: any) => formatPlayerForBlurb(p, true)),
       bench: othersSorted.map((p: any) => formatPlayerForBlurb(p, false)),
       projectedPts,
@@ -226,7 +267,111 @@ export default async function Home() {
     })
     .sort((a: any, b: any) => b.powerScore - a.powerScore);
 
-  // Last 3 weeks of blurbs so Claude can see what's already been said
+  // Last week's ranks (read first so blurbs can talk about movement)
+  let lastWeekRanks: Record<string, number> = {};
+  if (!IS_OFFSEASON) {
+    const { data: lastWeekData } = await supabase
+      .from("ranking_history")
+      .select("*")
+      .eq("week", CURRENT_WEEK - 1);
+
+    if (lastWeekData) {
+      lastWeekData.forEach((r: any) => {
+        lastWeekRanks[r.username] = r.rank;
+      });
+    }
+
+    const { data: thisWeekExists } = await supabase
+      .from("ranking_history")
+      .select("id")
+      .eq("week", CURRENT_WEEK)
+      .limit(1);
+
+    if (!thisWeekExists || thisWeekExists.length === 0) {
+      const rows = rankings.map((team: any, index: number) => ({
+        week: CURRENT_WEEK,
+        username: team.username,
+        rank: index + 1
+      }));
+      await supabase.from("ranking_history").insert(rows);
+    }
+  }
+
+  // Next week's opponents
+  const nextOppByUser: Record<string, string> = {};
+  const nextByMatchup: Record<string, any[]> = {};
+  (Array.isArray(nextMatchups) ? nextMatchups : []).forEach((m: any) => {
+    if (m.matchup_id === null || m.matchup_id === undefined) return;
+    if (!nextByMatchup[m.matchup_id]) nextByMatchup[m.matchup_id] = [];
+    nextByMatchup[m.matchup_id].push(m);
+  });
+  Object.values(nextByMatchup).forEach((pair: any[]) => {
+    if (pair.length !== 2) return;
+    const rA = rosters.find((r: any) => r.roster_id === pair[0].roster_id);
+    const rB = rosters.find((r: any) => r.roster_id === pair[1].roster_id);
+    const uA = userMap[rA?.owner_id];
+    const uB = userMap[rB?.owner_id];
+    if (!uA || !uB) return;
+    nextOppByUser[uA.username] = `${nick(uB.username)} (${rB.settings.wins || 0}-${rB.settings.losses || 0})`;
+    nextOppByUser[uB.username] = `${nick(uA.username)} (${rA.settings.wins || 0}-${rA.settings.losses || 0})`;
+  });
+
+  const rankingsWithContext = rankings.map((t: any, index: number) => {
+    const prev = lastWeekRanks[t.username];
+    const movementText = !prev
+      ? "no prior ranking"
+      : prev > index + 1
+        ? `up ${prev - (index + 1)} spots (was #${prev})`
+        : prev < index + 1
+          ? `down ${(index + 1) - prev} spots (was #${prev})`
+          : `unchanged at #${prev}`;
+    return { ...t, movementText, nextOpp: nextOppByUser[t.username] || "unknown" };
+  });
+
+  const standingsText = [...rankings]
+    .sort((a: any, b: any) => (b.wins - a.wins) || (b.points - a.points))
+    .map((t: any, i: number) => `${i + 1}. ${nick(t.username)} ${t.wins}-${t.losses} (${t.points.toFixed(1)} pts)`)
+    .join("\n");
+
+  // Format league transactions (trades, waivers, drops)
+  const playerName = (id: string) => allPlayers[id]?.full_name || id;
+  const transactionLines: string[] = [];
+  transactions
+    .filter((t: any) => t.status === "complete")
+    .sort((a: any, b: any) => (b.created || 0) - (a.created || 0))
+    .slice(0, 30)
+    .forEach((t: any) => {
+      const date = t.created ? new Date(t.created).toLocaleDateString() : "";
+      if (t.type === "trade") {
+        const gets: Record<number, string[]> = {};
+        Object.entries(t.adds || {}).forEach(([pid, rid]: any) => {
+          if (!gets[rid]) gets[rid] = [];
+          gets[rid].push(playerName(pid));
+        });
+        (t.draft_picks || []).forEach((pk: any) => {
+          const rid = pk.owner_id;
+          if (!gets[rid]) gets[rid] = [];
+          gets[rid].push(`${pk.season} round ${pk.round} pick`);
+        });
+        const parts = Object.entries(gets).map(
+          ([rid, items]) => `${rosterNickById[Number(rid)] || "someone"} got ${items.join(", ")}`
+        );
+        if (parts.length > 0) transactionLines.push(`TRADE (${date}): ${parts.join(" | ")}`);
+      } else {
+        const adds = Object.keys(t.adds || {});
+        const drops = Object.keys(t.drops || {});
+        const rid = (t.roster_ids || [])[0];
+        const who = rosterNickById[rid] || "someone";
+        if (adds.length > 0) {
+          transactionLines.push(`${who} ${t.type === "waiver" ? "claimed" : "added"} ${adds.map(playerName).join(", ")} (${date})${drops.length > 0 ? `, dropped ${drops.map(playerName).join(", ")}` : ""}`);
+        } else if (drops.length > 0) {
+          transactionLines.push(`${who} dropped ${drops.map(playerName).join(", ")} (${date})`);
+        }
+      }
+    });
+  const transactionsText = transactionLines.join("\n");
+
+  // Past blurbs (last 3 weeks), weekly notes
   let lastWeekBlurbs: string[] = [];
   try {
     const { data: recentBlurbData } = await supabase
@@ -268,19 +413,48 @@ export default async function Home() {
     .order("created_at", { ascending: false })
     .limit(1);
 
-    if (cachedBlurbs && cachedBlurbs.length > 0) {
-      blurbs = JSON.parse(cachedBlurbs[0].blurbs);
-    } else {
-      blurbs = await generateTeamBlurbs(rankings, IS_OFFSEASON, CURRENT_WEEK, rosterInjuries, rosterPlayers, weeklyNotes, lastWeekBlurbs);
-      const allFailed = blurbs.every((b: string) => b === "Blurb unavailable.");
-      if (!allFailed) {
-        await supabase.from("blurbs_cache").insert([{
-          week: CURRENT_WEEK,
-          is_offseason: IS_OFFSEASON,
-          blurbs: JSON.stringify(blurbs)
-        }]);
+  if (cachedBlurbs && cachedBlurbs.length > 0) {
+    blurbs = JSON.parse(cachedBlurbs[0].blurbs);
+  } else {
+    // News brief: researched once per week and saved so you can read or edit it in Supabase
+    let newsBrief = "";
+    try {
+      const { data: briefData } = await supabase
+        .from("news_briefs")
+        .select("brief")
+        .eq("week", CURRENT_WEEK)
+        .limit(1);
+      if (briefData && briefData.length > 0) {
+        newsBrief = briefData[0].brief;
+      } else {
+        newsBrief = await getNewsBrief(Array.from(notableNames), transactionsText, CURRENT_WEEK);
+        if (newsBrief) {
+          await supabase.from("news_briefs").insert([{ week: CURRENT_WEEK, brief: newsBrief }]);
+        }
       }
+    } catch (e) {
+      console.log("News brief step failed", e);
     }
+
+    blurbs = await generateTeamBlurbs(
+      rankingsWithContext,
+      IS_OFFSEASON,
+      CURRENT_WEEK,
+      rosterInjuries,
+      rosterPlayers,
+      weeklyNotes,
+      lastWeekBlurbs,
+      { newsBrief, transactions: transactionsText, standings: standingsText }
+    );
+    const allFailed = blurbs.every((b: string) => b === "Blurb unavailable.");
+    if (!allFailed) {
+      await supabase.from("blurbs_cache").insert([{
+        week: CURRENT_WEEK,
+        is_offseason: IS_OFFSEASON,
+        blurbs: JSON.stringify(blurbs)
+      }]);
+    }
+  }
 
   const matchupMap: Record<string, any[]> = {};
   matchups.forEach((m: any) => {
@@ -350,35 +524,6 @@ export default async function Home() {
           }])
         )
       );
-    }
-  }
-
-  let lastWeekRanks: Record<string, number> = {};
-  if (!IS_OFFSEASON) {
-    const { data: lastWeekData } = await supabase
-      .from("ranking_history")
-      .select("*")
-      .eq("week", CURRENT_WEEK - 1);
-
-    if (lastWeekData) {
-      lastWeekData.forEach((r: any) => {
-        lastWeekRanks[r.username] = r.rank;
-      });
-    }
-
-    const { data: thisWeekExists } = await supabase
-      .from("ranking_history")
-      .select("id")
-      .eq("week", CURRENT_WEEK)
-      .limit(1);
-
-    if (!thisWeekExists || thisWeekExists.length === 0) {
-      const rows = rankings.map((team: any, index: number) => ({
-        week: CURRENT_WEEK,
-        username: team.username,
-        rank: index + 1
-      }));
-      await supabase.from("ranking_history").insert(rows);
     }
   }
 
